@@ -1,16 +1,23 @@
 """FFmpeg reader with a single latest-frame slot and watchdog."""
-import subprocess, threading, time
+import logging, subprocess, threading, time
 import numpy as np
 
 class LatestVideo:
     def __init__(self,url,w,h,fps):
-        self.url=url;self.w=w;self.h=h;self.fps=fps;self.cv=threading.Condition();self.frame=None;self.seq=0;self.closed=False;self.proc=None;self.thread=None
+        self.url=url;self.w=w;self.h=h;self.fps=fps;self.cv=threading.Condition();self.frame=None;self.seq=0;self.closed=False;self.proc=None;self.thread=None;self._close_lock=threading.Lock()
     def start(self):
         args=['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-fflags','nobuffer','-flags','low_delay','-probesize','32768','-analyzeduration','1000000']
         if self.url.startswith('rtsp:'):args+=['-rtsp_transport','tcp']
         args+=['-i',self.url,'-an','-sn','-vf',f'fps={self.fps},scale={self.w}:{self.h}:force_original_aspect_ratio=decrease,pad={self.w}:{self.h}:(ow-iw)/2:(oh-ih)/2','-pix_fmt','rgb24','-threads','1','-f','rawvideo','pipe:1']
         self.proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=None,bufsize=0)
-        self.thread=threading.Thread(target=self._read,daemon=True);self.thread.start();return self
+        self.thread=threading.Thread(target=self._read,daemon=True)
+        try:
+            self.thread.start()
+        except BaseException:
+            self.thread = None
+            self.close()
+            raise
+        return self
     def _read(self):
         size=self.w*self.h*3
         try:
@@ -21,7 +28,11 @@ class LatestVideo:
                     if not n:return
                     off+=n
                 with self.cv:
+                    if self.closed: return
                     self.seq+=1;self.frame=(self.seq,time.monotonic(),np.frombuffer(data,np.uint8).reshape(self.h,self.w,3));self.cv.notify_all()
+        except OSError:
+            if not self.closed:
+                logging.exception('FFmpeg frame read failed')
         finally:
             with self.cv:self.closed=True;self.cv.notify_all()
     def next(self,seq,timeout=1):
@@ -29,15 +40,30 @@ class LatestVideo:
             self.cv.wait_for(lambda:self.closed or self.seq>seq,timeout)
             return self.frame if self.seq>seq else None
     def close(self):
-        self.closed=True
-        if self.proc:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:self.proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:self.proc.kill();self.proc.wait()
-            if self.thread:self.thread.join(timeout=2)
-            self.proc.stdout.close()
-        with self.cv:self.cv.notify_all()
+        with self._close_lock:
+            with self.cv:
+                self.closed = True
+                self.frame = None
+                self.cv.notify_all()
+            proc = self.proc
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                if self.thread:
+                    self.thread.join(timeout=2)
+                    if self.thread.is_alive():
+                        raise RuntimeError('FFmpeg reader did not stop')
+            finally:
+                if proc.poll() is not None:
+                    proc.stdout.close()
+                    self.proc = None
 
 
 class BrowserVideo:

@@ -1,5 +1,5 @@
 import os, time, threading, uuid, base64, json, hmac, logging, asyncio
-from collections import deque
+from .events import EventLog, events, CaptureEventStream
 from contextlib import asynccontextmanager
 from pathlib import Path
 import numpy as np
@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse, Response, HTMLResponse, FileRes
 from pydantic import BaseModel, Field
 from .input import LatestVideo, BrowserVideo, decode_browser_jpeg
 from .rig import Retarget
-from .vrma import encode
+from .vrma import encode, PoseRecording
 from .selection import NearestPerson, depth
 
 MODEL=os.getenv('CAPTURE_MODEL','medium-commercial'); DEVICE=os.getenv('CAPTURE_DEVICE','cuda'); KEY=os.getenv('CAPTURE_API_KEY','')
@@ -32,18 +32,17 @@ class Start(BaseModel):
     root_motion:bool=False; record:bool=True; max_duration:float=Field(300,ge=0,le=600)
     preview:bool=False
 
-class Job:
+class Job(EventLog):
     def __init__(self, cfg):
-        self.cfg=cfg;self.id=uuid.uuid4().hex;self.stop=threading.Event();self.cv=threading.Condition();self.events=deque(maxlen=12);self.event_seq=0;self.state='waiting';self.final=None;self.error=None;self.frames=0;self.dropped=0;self.jpeg=None;self.joints=None;self.rotations=None;self.root=None;self.fps=0.;self.thread=None;self.person_depth=None;self.candidates=0;self.person_switches=0
+        super().__init__()
+        self.cfg=cfg;self.id=uuid.uuid4().hex;self.stop=threading.Event();self.state='waiting';self.final=None;self.error=None;self.frames=0;self.dropped=0;self.jpeg=None;self.joints=None;self.rotations=None;self.root=None;self.fps=0.;self.thread=None;self.person_depth=None;self.candidates=0;self.person_switches=0
         self.browser=BrowserVideo() if cfg.source==BROWSER_SOURCE else None
-    def emit(self, kind, **data):
-        with self.cv:
-            self.event_seq+=1;self.events.append((self.event_seq,dict(type=kind,**data)));self.cv.notify_all()
     def chunk(self, frames):
         if len(frames)<2:return
         self.emit('chunk',start=frames[0][0],end=frames[-1][0],vrma_base64=base64.b64encode(encode(frames)).decode())
     def run(self, pipeline):
-        cfg=self.cfg;ret=Retarget(cfg.root_motion);all_frames=[];chunk=[];t0=None;last=None;started=time.monotonic();reader=None;seq=0;last_frame=started;last_pose=None;count=0;last_time=None;elapsed=0.0;reconnect=False
+        cfg=self.cfg;ret=Retarget(cfg.root_motion);all_frames=PoseRecording();chunk=[];t0=None;last=None;started=time.monotonic();reader=None;seq=0;last_frame=started;last_pose=None;count=0;last_time=None;elapsed=0.0;reconnect=False
+        error = None
         try:
             # Reset per-source temporal state without loading model weights again.
             pipeline._frame=0;pipeline._boxes=np.zeros((0,4),np.float32);pipeline._scores=np.zeros(0,np.float32)
@@ -98,18 +97,24 @@ class Job:
                 if elapsed-chunk[0][0]>=cfg.chunk_duration-1e-6:
                     self.chunk(chunk);chunk=[f]
             if len(chunk)>1:self.chunk(chunk)
-            if all_frames:self.final=encode(all_frames)
-            self.emit('final',frames=self.frames,recorded=self.final is not None);self.emit('done');self.state='finished'
+            if all_frames:self.final=all_frames.encode()
         except Exception:
-            logging.exception('capture failed');self.error='Capture failed; inspect server logs';self.emit('error',message=self.error);self.state='failed'
+            logging.exception('capture failed')
+            error = 'Capture failed; inspect server logs'
         finally:
-            if reader:reader.close()
-            if self.browser:self.browser.close()
-            with self.cv:self.cv.notify_all()
+            # Close each distinct reader once, even if the other one fails.
+            for source in (reader, self.browser if self.browser is not reader else None):
+                if source is not None:
+                    try:
+                        source.close()
+                    except Exception:
+                        logging.exception('capture source cleanup failed')
+                        error = error or 'Capture cleanup failed; inspect server logs'
+            self.finish(error)
     def status(self):return dict(id=self.id,source=self.cfg.source,capture_fps=self.cfg.fps,state=self.state,stopping=self.stop.is_set() and self.state not in ('finished','failed'),camera_connected=bool(self.browser and self.browser.owner is not None),frames=self.frames,dropped=self.dropped,fps=round(self.fps,1),recorded=self.final is not None,error=self.error,person_depth_m=self.person_depth,candidates=self.candidates,person_switches=self.person_switches)
 
 class Manager:
-    def __init__(self):self.pipeline=None;self.error=None;self.jobs={};self.lock=threading.Lock();self.loading=True
+    def __init__(self):self.pipeline=None;self.error=None;self.jobs={};self.lock=threading.Lock();self.loading=True;self.closing=False
     def load(self):
         try:
             if MODEL!='medium-commercial' and os.getenv('ALLOW_NONCOMMERCIAL')!='1':raise RuntimeError('Explicit opt-in required for non-commercial weights')
@@ -120,7 +125,7 @@ class Manager:
         finally:self.loading=False
     def start(self,cfg):
         with self.lock:
-            if self.pipeline is None:raise HTTPException(503,'Model not ready')
+            if self.closing or self.pipeline is None:raise HTTPException(503,'Model not ready')
             if cfg.record and cfg.max_duration==0:raise HTTPException(400,'Unlimited capture requires record=false')
             if cfg.source not in SOURCES and cfg.source!=BROWSER_SOURCE:raise HTTPException(400,'Unknown source')
             if any(j.thread and j.thread.is_alive() for j in self.jobs.values()):raise HTTPException(409,'Only one active capture is supported')
@@ -129,18 +134,30 @@ class Manager:
     def current(self):
         with self.lock:return next(iter(self.jobs.values()),None)
     def get(self,id):
-        j=self.jobs.get(id)
+        with self.lock:
+            j=self.jobs.get(id)
         if j is None:raise HTTPException(404,'Unknown capture')
         return j
+    def shutdown(self):
+        with self.lock:
+            self.closing = True
+            jobs = list(self.jobs.values())
+        for job in jobs:
+            job.stop.set()
+        for job in jobs:
+            if job.thread:
+                job.thread.join(timeout=15)
+                if job.thread.is_alive():
+                    logging.warning('Capture worker did not stop within shutdown timeout')
 manager=Manager()
 @asynccontextmanager
 async def lifespan(app):
     if not KEY:raise RuntimeError('Set CAPTURE_API_KEY before startup')
     threading.Thread(target=manager.load,daemon=True).start()
-    yield
-    for j in manager.jobs.values():
-        j.stop.set()
-        if j.thread:j.thread.join(timeout=15)
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(manager.shutdown)
 app=FastAPI(title='video-to-vrma',version='0.1.3',lifespan=lifespan)
 def auth(authorization:str=Header(default='')):
     if not KEY or not hmac.compare_digest(authorization.encode(),('Bearer '+KEY).encode()):raise HTTPException(401,'Invalid API key')
@@ -182,23 +199,8 @@ def file(id:str):
     j=manager.get(id)
     if j.final is None:raise HTTPException(409,'Recording unavailable')
     return Response(j.final,media_type='model/gltf-binary',headers={'Content-Disposition':'attachment; filename="capture.vrma"','Cache-Control':'no-store'})
-def events(j):
-    seq=0
-    while True:
-        with j.cv:
-            j.cv.wait_for(lambda:j.event_seq>seq or j.state in ('finished','failed'),timeout=5)
-            batch=[(n,e) for n,e in j.events if n>seq]
-            terminal=j.state in ('finished','failed')
-        if not batch:
-            if terminal:break
-            yield ': keepalive\n\n';continue
-        if batch[0][0]>seq+1:yield 'data: '+json.dumps({'type':'gap','missed':batch[0][0]-seq-1})+'\n\n'
-        for n,e in batch:
-            seq=n;yield 'data: '+json.dumps(e,separators=(',',':'))+'\n\n'
-            if e['type']=='done':yield 'data: [DONE]\n\n';return
-            if e['type']=='error':return
 @app.get('/v1/motions/captures/{id}/stream',dependencies=[Depends(auth)])
-def stream(id:str):return StreamingResponse(events(manager.get(id)),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
+def stream(id:str):return CaptureEventStream(events(manager.get(id)),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
 
 
 @app.websocket('/v1/motions/captures/{id}/camera')

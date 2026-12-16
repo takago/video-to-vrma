@@ -51,4 +51,8 @@ def test_api_auth_and_source(monkeypatch):
 
 def test_events():
     from video_to_vrma.server import Job,Start,events
-    j=Job(Start());j.emit('meta');j.emit('done');j.state='finished';assert list(events(j))[-1]=='data: [DONE]\n\n'
+    import asyncio
+    j=Job(Start());j.emit('meta');j.finish()
+    async def collect():
+        return [line async for line in events(j)]
+    assert asyncio.run(collect())[-1]=='data: [DONE]\n\n'
