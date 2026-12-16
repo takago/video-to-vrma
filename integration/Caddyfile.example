@@ -1,0 +1,13 @@
+# Merge these handle blocks into the existing VRM-Motion-API site block.
+# The capture backend and motion API use the same Bearer key.
+@capture path /v1/motions/captures /v1/motions/captures/* /capture-ui /capture-ui/*
+handle @capture {
+    reverse_proxy 127.0.0.1:28004 {
+        flush_interval -1
+    }
+}
+handle {
+    reverse_proxy 127.0.0.1:28003 {
+        flush_interval -1
+    }
+}

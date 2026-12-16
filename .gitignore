@@ -1,0 +1,7 @@
+.env
+__pycache__/
+.pytest_cache/
+.venv/
+*.vrma
+video_to_vrma/milo.vrm
+video_to_vrma/milo.vrm.tmp

@@ -1,0 +1,1 @@
+{"name":"video-to-vrma-viewer","private":true,"type":"module","scripts":{"build":"esbuild viewer.js --bundle --format=esm --minify --outfile=../video_to_vrma/viewer.js"},"dependencies":{"three":"^0.179.0","@pixiv/three-vrm":"^3.4.0"},"devDependencies":{"esbuild":"^0.25.0"}}

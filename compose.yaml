@@ -1,0 +1,24 @@
+services:
+  video-to-vrma:
+    build:
+      context: .
+      args:
+        INSTANTHMR_REF: ${INSTANTHMR_REF:-main}
+        MILO_REF: ${MILO_REF:-main}
+    env_file: .env
+    ports:
+      - "127.0.0.1:28004:28004"
+      - "${CAPTURE_BIND_IP:-127.0.0.1}:9001:9001/udp"
+    volumes:
+      - model-cache:/cache
+    working_dir: /cache
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${CAPTURE_GPU:-0}"]
+              capabilities: [gpu]
+volumes:
+  model-cache:
