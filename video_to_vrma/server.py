@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import cv2
 from fastapi import FastAPI, HTTPException, Depends, Header, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse, Response, HTMLResponse, FileResponse
+from fastapi.responses import Response, HTMLResponse, FileResponse
 from pydantic import BaseModel, Field
 from .input import LatestVideo, BrowserVideo, decode_browser_jpeg
 from .rig import Retarget
@@ -41,9 +41,10 @@ class Job(EventLog):
         if len(frames)<2:return
         self.emit('chunk',start=frames[0][0],end=frames[-1][0],vrma_base64=base64.b64encode(encode(frames)).decode())
     def run(self, pipeline):
-        cfg=self.cfg;ret=Retarget(cfg.root_motion);all_frames=PoseRecording();chunk=[];t0=None;last=None;started=time.monotonic();reader=None;seq=0;last_frame=started;last_pose=None;count=0;last_time=None;elapsed=0.0;reconnect=False
+        cfg=self.cfg;chunk=[];t0=None;last=None;started=time.monotonic();reader=None;seq=0;last_frame=started;last_pose=None;count=0;last_time=None;elapsed=0.0;reconnect=False
         error = None
         try:
+            all_frames=PoseRecording()
             # Reset per-source temporal state without loading model weights again.
             pipeline._frame=0;pipeline._boxes=np.zeros((0,4),np.float32);pipeline._scores=np.zeros(0,np.float32)
             from instanthmr.pipeline import keypoint_box
@@ -119,10 +120,19 @@ class Manager:
         try:
             if MODEL!='medium-commercial' and os.getenv('ALLOW_NONCOMMERCIAL')!='1':raise RuntimeError('Explicit opt-in required for non-commercial weights')
             from instanthmr import PosePipeline
-            self.pipeline=PosePipeline(MODEL,fit=int(os.getenv('CAPTURE_FIT','1')),device=DEVICE,detector=os.getenv('CAPTURE_DETECTOR','nano'),max_persons=int(os.getenv('CAPTURE_MAX_PERSONS','4')),detector_stride=int(os.getenv('CAPTURE_STRIDE','3')),pose_filter=None)
-            if DEVICE in ('cuda','tensorrt') and self.pipeline.hmr.provider=='CPUExecutionProvider':raise RuntimeError('GPU provider not available')
-        except Exception:self.pipeline=None;self.error='Model initialization failed; inspect server logs';logging.exception('model initialization failed')
-        finally:self.loading=False
+            pipeline=PosePipeline(MODEL,fit=int(os.getenv('CAPTURE_FIT','1')),device=DEVICE,detector=os.getenv('CAPTURE_DETECTOR','nano'),max_persons=int(os.getenv('CAPTURE_MAX_PERSONS','4')),detector_stride=int(os.getenv('CAPTURE_STRIDE','3')),pose_filter=None)
+            if DEVICE in ('cuda','tensorrt') and pipeline.hmr.provider=='CPUExecutionProvider':raise RuntimeError('GPU provider not available')
+            with self.lock:
+                if not self.closing:
+                    self.pipeline=pipeline
+                    self.error=None
+        except Exception:
+            with self.lock:
+                self.pipeline=None;self.error='Model initialization failed; inspect server logs'
+            logging.exception('model initialization failed')
+        finally:
+            with self.lock:
+                self.loading=False
     def start(self,cfg):
         with self.lock:
             if self.closing or self.pipeline is None:raise HTTPException(503,'Model not ready')

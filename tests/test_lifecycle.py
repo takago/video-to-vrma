@@ -102,3 +102,32 @@ def test_packed_recording_byte_equivalent():
         rec.append(frame)
     assert rec.encode() == encode(frames)
     assert len(rec.blocks) == 4
+
+
+def test_invalid_gpu_model_never_published(monkeypatch):
+    import sys
+    from types import ModuleType
+    from video_to_vrma import server
+    manager = server.Manager()
+    package = ModuleType('instanthmr')
+    class HMR:
+        @property
+        def provider(self):
+            assert manager.pipeline is None
+            return 'CPUExecutionProvider'
+    package.PosePipeline = lambda *a, **k: SimpleNamespace(hmr=HMR())
+    monkeypatch.setitem(sys.modules, 'instanthmr', package)
+    monkeypatch.setattr(server, 'DEVICE', 'cuda')
+    monkeypatch.setattr(server, 'MODEL', 'medium-commercial')
+    manager.load()
+    assert manager.pipeline is None and manager.error and not manager.loading
+
+
+def test_job_init_failure_publishes_terminal_error(monkeypatch):
+    from video_to_vrma import server
+    def fail():
+        raise RuntimeError('initial allocation failed')
+    monkeypatch.setattr(server, 'PoseRecording', fail)
+    job = Job(Start(source='browser-camera'))
+    job.run(SimpleNamespace())
+    assert job.state == 'failed' and job.browser.closed

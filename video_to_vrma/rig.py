@@ -2,7 +2,7 @@
 Canonical VRM T pose: +Y up, +Z forward, anatomical left +X.
 """
 import numpy as np
-from scipy.spatial.transform import Rotation as R, Slerp
+from scipy.spatial.transform import Rotation as R
 
 BONES = {'hips':(None,(0,0.95,0)), 'spine':('hips',(0,.15,0)), 'chest':('spine',(0,.18,0)), 'neck':('chest',(0,.17,0)), 'head':('neck',(0,.10,0))}
 for side, s in [('left',1),('right',-1)]:
