@@ -9,6 +9,7 @@ from fastapi.responses import Response, HTMLResponse, FileResponse
 from pydantic import BaseModel, Field
 from .input import LatestVideo, BrowserVideo, decode_browser_jpeg
 from .rig import Retarget
+from .pose_start import StartPose
 from .vrma import encode, PoseRecording
 from .selection import NearestPerson, depth
 
@@ -31,10 +32,12 @@ class Start(BaseModel):
     source:str='camera'; fps:int=Field(30,ge=5,le=60); chunk_duration:float=Field(.5,ge=.1,le=5)
     root_motion:bool=False; record:bool=True; max_duration:float=Field(300,ge=0,le=600)
     preview:bool=False
+    initialPose:dict|None=None
 
 class Job(EventLog):
     def __init__(self, cfg):
         super().__init__()
+        self.start_pose=StartPose(cfg.initialPose)
         self.cfg=cfg;self.id=uuid.uuid4().hex;self.stop=threading.Event();self.state='waiting';self.final=None;self.error=None;self.frames=0;self.dropped=0;self.jpeg=None;self.joints=None;self.rotations=None;self.root=None;self.fps=0.;self.thread=None;self.person_depth=None;self.candidates=0;self.person_switches=0
         self.browser=BrowserVideo() if cfg.source==BROWSER_SOURCE else None
     def chunk(self, frames):
@@ -79,7 +82,7 @@ class Job(EventLog):
                         self.person_switches+=1;self.emit('person_switched',depth_m=self.person_depth);ret=Retarget(cfg.root_motion);last_pose=None
                     try:q,root=ret.frame(person.joints_3d_local,person.cam_trans)
                     except ValueError:continue
-                    last_pose=(q,root);self.joints=(person.joints_3d_local*[1,-1,-1]).tolist();self.rotations={k:v.tolist() for k,v in q.items()};self.root=root.tolist()
+                    last_pose=(q,root);self.joints=(person.joints_3d_local*[1,-1,-1]).tolist()
                 else:
                     self.person_depth=None
                     if last_pose is None:continue
@@ -92,6 +95,8 @@ class Job(EventLog):
                     elapsed+=max(dt,1e-5)
                 reconnect=False;last_time=t
                 if last is not None and elapsed<=last:continue
+                q,root=self.start_pose.apply(elapsed,q,root)
+                self.rotations={k:v.tolist() for k,v in q.items()};self.root=root.tolist()
                 f=(elapsed,q,root);last=elapsed;chunk.append(f)
                 if cfg.record:all_frames.append(f)
                 self.frames+=1;self.fps=(self.frames-1)/max(.001,t-t0)
@@ -168,7 +173,7 @@ async def lifespan(app):
         yield
     finally:
         await asyncio.to_thread(manager.shutdown)
-app=FastAPI(title='video-to-vrma',version='0.1.3',lifespan=lifespan)
+app=FastAPI(title='video-to-vrma',version='0.2.0',lifespan=lifespan)
 def auth(authorization:str=Header(default='')):
     if not KEY or not hmac.compare_digest(authorization.encode(),('Bearer '+KEY).encode()):raise HTTPException(401,'Invalid API key')
 @app.get('/livez')
@@ -188,7 +193,9 @@ def sample_avatar():
 @app.get('/v1/motions/captures/health',dependencies=[Depends(auth)])
 def health():return {'ready':manager.pipeline is not None,'loading':manager.loading,'model':MODEL,'device':DEVICE,'error':manager.error,'sources':list(SOURCES),'source_options':source_options()}
 @app.post('/v1/motions/captures',dependencies=[Depends(auth)],status_code=202)
-def start(cfg:Start):return manager.start(cfg).status()
+def start(cfg:Start):
+    try:return manager.start(cfg).status()
+    except ValueError as exc:raise HTTPException(422,"Invalid initialPose") from exc
 @app.get('/v1/motions/captures/current',dependencies=[Depends(auth)])
 def current():
     j=manager.current();return j.status() if j else None

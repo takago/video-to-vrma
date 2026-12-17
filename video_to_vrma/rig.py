@@ -4,9 +4,9 @@ Canonical VRM T pose: +Y up, +Z forward, anatomical left +X.
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
-BONES = {'hips':(None,(0,0.95,0)), 'spine':('hips',(0,.15,0)), 'chest':('spine',(0,.18,0)), 'neck':('chest',(0,.17,0)), 'head':('neck',(0,.10,0))}
+BONES = {'hips':(None,(0,0.95,0)), 'spine':('hips',(0,.15,0)), 'chest':('spine',(0,.18,0)), 'upperChest':('chest',(0,.055,0)), 'neck':('upperChest',(0,.115,0)), 'head':('neck',(0,.10,0))}
 for side, s in [('left',1),('right',-1)]:
-    for n,p,v in [('Shoulder','chest',(s*.08,.12,0)),('UpperArm',side+'Shoulder',(s*.10,0,0)),('LowerArm',side+'UpperArm',(s*.28,0,0)),('Hand',side+'LowerArm',(s*.25,0,0)),('UpperLeg','hips',(s*.10,-.03,0)),('LowerLeg',side+'UpperLeg',(0,-.42,0)),('Foot',side+'LowerLeg',(0,-.42,0)),('Toes',side+'Foot',(0,-.05,.14))]: BONES[side+n]=(p,v)
+    for n,p,v in [('Shoulder','upperChest',(s*.08,.065,0)),('UpperArm',side+'Shoulder',(s*.10,0,0)),('LowerArm',side+'UpperArm',(s*.28,0,0)),('Hand',side+'LowerArm',(s*.25,0,0)),('UpperLeg','hips',(s*.10,-.03,0)),('LowerLeg',side+'UpperLeg',(0,-.42,0)),('Foot',side+'LowerLeg',(0,-.42,0)),('Toes',side+'Foot',(0,-.05,.14))]: BONES[side+n]=(p,v)
     for finger in ('Thumb','Index','Middle','Ring','Little'):
         names=('Metacarpal','Proximal','Distal') if finger=='Thumb' else ('Proximal','Intermediate','Distal')
         for i,n in enumerate(names):
@@ -48,6 +48,7 @@ class Retarget:
         setrot('hips',lambda p:basis(j[9]-j[10],torso))
         setrot('spine',lambda p:p)
         setrot('chest',lambda p:basis(j[5]-j[6],torso))
+        setrot('upperChest',lambda p:p)
         setrot('neck',lambda p:p)
         setrot('head',lambda p:basis(j[3]-j[4],(j[3]+j[4])/2-j[69]))
         for side,s,sh,el,wr,h,k,a,toe,heel,base in [('left',1,5,7,62,9,11,13,15,17,42),('right',-1,6,8,41,10,12,14,18,20,21)]:

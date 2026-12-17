@@ -1,4 +1,4 @@
-# video-to-vrma v0.1.3 (experimental)
+# video-to-vrma v0.2.0 (experimental)
 
 ブラウザのカメラやネットワーク映像から人の動作を抽出してVRMA（VRM Animation 1.0）を生成する，モデル常駐型の独立サーバです．LLMは使用しません．VRM-Motion-APIの第3バックエンドとして利用することを想定しています．
 
@@ -201,3 +201,7 @@ PYTHONPATH=. python tools/srt-smoke.py
 PYTHONPATH=. python tools/srt-delayed-smoke.py
 python -m pytest -q
 ```
+
+## v0.2.0 — 共通開始姿勢
+
+キャプチャ開始要求の `initialPose`（任意，VRM基準の rotations/hipsOffset）から最初の映像推定姿勢へ0.35秒で遷移します．録画とライブ出力の両方に反映します．upperChestを追加して標準22ボーン＋手指の出力にしました．未指定時は従来の推定方式です．
